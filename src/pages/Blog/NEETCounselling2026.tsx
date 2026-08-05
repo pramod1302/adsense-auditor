@@ -1,4 +1,4 @@
-import { Calendar, User, Tag, Clock, ArrowLeft, Share2, Mail, ExternalLink, GraduationCap, FileText, CheckCircle, AlertCircle, BookOpen, Users, Award, Building2 } from 'lucide-react'
+import { Calendar, User, Clock, ArrowLeft, Share2, Mail, ExternalLink, GraduationCap, FileText, CheckCircle, AlertCircle } from 'lucide-react'
 
 export default function NEETCounselling2026() {
   const shareUrl = typeof window !== 'undefined' ? window.location.href : 'https://adsenseauditor.com/blog/neet-counselling-2026'
