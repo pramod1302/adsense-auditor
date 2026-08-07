@@ -36,6 +36,13 @@ interface AuditData {
   timestamp: string
 }
 
+interface PathChecks {
+  privacy: boolean
+  terms: boolean
+  about: boolean
+  contact: boolean
+}
+
 type TierRegion = 'tier1' | 'global' | 'asia'
 type NicheCategory = 'finance' | 'tech' | 'health' | 'general'
 
@@ -67,53 +74,60 @@ export default function App() {
   const minimumThreshold = 100 // AdSense minimum payout threshold ($100 USD)
   const percentToPayout = Math.min(Math.round((estimatedMonthlyEarnings / minimumThreshold) * 100), 100)
 
-  const fetchRawHtml = async (targetUrl: string): Promise<string> => {
-    const encoded = encodeURIComponent(targetUrl)
-    const proxyEndpoints = [
-      `https://api.allorigins.win/raw?url=${encoded}`,
-      `https://corsproxy.io/?${encoded}`,
-      `https://api.codetabs.com/v1/proxy?quest=${encoded}`
-    ]
+  // Pre-computed class strings (avoids multi-line ternaries inside JSX template literals,
+  // which some parsers/transforms choke on)
+  const getScoreColorClass = (score: number): string => {
+    if (score >= 80) return 'text-emerald-600'
+    if (score >= 60) return 'text-amber-600'
+    return 'text-rose-600'
+  }
 
-    for (const proxyUrl of proxyEndpoints) {
-      try {
-        const controller = new AbortController()
-        const timeoutId = setTimeout(() => controller.abort(), 6000)
+  const payoutBarColorClass = percentToPayout >= 100 ? 'bg-emerald-500' : 'bg-blue-600'
 
-        const response = await fetch(proxyUrl, { signal: controller.signal })
-        clearTimeout(timeoutId)
+  // Fetch HTML + real server-side path checks via the Vercel serverless proxy (/api/audit)
+  const fetchAuditData = async (targetUrl: string): Promise<{ html: string; pathChecks: PathChecks }> => {
+    try {
+      const proxyUrl = `/api/audit?url=${encodeURIComponent(targetUrl)}`
+      const response = await fetch(proxyUrl)
 
-        if (response.ok) {
-          const html = await response.text()
-          if (html && html.trim().length > 150) {
-            return html
-          }
-        }
-      } catch {
-        continue
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}))
+        throw new Error(errorData.error || `Failed to fetch: ${response.status} ${response.statusText}`)
       }
-    }
 
-    throw new Error(
-      'Unable to fetch website HTML. Please check your connection or try again later.'
-    )
+      const data = await response.json()
+
+      if (!data.html || data.html.trim().length < 100) {
+        throw new Error('Website returned empty or insufficient content.')
+      }
+
+      return {
+        html: data.html,
+        pathChecks: data.pathChecks || { privacy: false, terms: false, about: false, contact: false }
+      }
+    } catch (error) {
+      if (error instanceof Error) {
+        throw error
+      }
+      throw new Error('Unable to fetch website data. Please check the URL and try again.')
+    }
   }
 
   const normalizeUrl = (input: string): string => {
     let url = input.trim()
-    
+
     if (!/^https?:\/\//i.test(url)) {
       url = 'https://' + url
     }
-    
+
     try {
       const parsed = new URL(url)
       const hostname = parsed.hostname
-      
+
       if (!hostname.startsWith('www.') && hostname.split('.').length === 2) {
         parsed.hostname = 'www.' + hostname
       }
-      
+
       return parsed.toString()
     } catch {
       if (!url.startsWith('http')) {
@@ -123,38 +137,6 @@ export default function App() {
     }
   }
 
-  const checkDirectPath = async (baseUrl: string, paths: string[]): Promise<boolean> => {
-    const domains = [
-      baseUrl,
-      baseUrl.replace('https://www.', 'https://'),
-      baseUrl.replace('http://www.', 'http://')
-    ]
-    
-    const uniqueDomains = [...new Set(domains)]
-    
-    for (const domain of uniqueDomains) {
-      for (const path of paths) {
-        try {
-          const testUrl = domain + path
-          const controller = new AbortController()
-          const timeoutId = setTimeout(() => controller.abort(), 3000)
-          const response = await fetch(testUrl, { 
-            signal: controller.signal,
-            mode: 'no-cors'
-          })
-          clearTimeout(timeoutId)
-          
-          if (response.type === 'opaque' || response.type === 'basic' || response.type === 'cors') {
-            return true
-          }
-        } catch {
-          continue
-        }
-      }
-    }
-    return false
-  }
-
   const analyzeWebsite = async (e?: React.FormEvent) => {
     if (e) e.preventDefault()
     if (!urlInput.trim()) return
@@ -162,7 +144,7 @@ export default function App() {
     setIsLoading(true)
     setErrorMsg(null)
     setAuditResults(null)
-    setLoadingStage('Connecting to target domain...')
+    setLoadingStage('Connecting to target domain via API proxy...')
 
     try {
       const formattedUrl = normalizeUrl(urlInput)
@@ -170,10 +152,10 @@ export default function App() {
       const domainName = parsedUrl.hostname.replace(/^www\./, '')
       const baseUrl = parsedUrl.origin
 
-      setLoadingStage(`Fetching HTML structure for ${domainName}...`)
-      const rawHtml = await fetchRawHtml(baseUrl)
+      setLoadingStage(`Fetching HTML structure and checking policy pages for ${domainName}...`)
+      const { html: rawHtml, pathChecks } = await fetchAuditData(baseUrl)
 
-      setLoadingStage('Analyzing links with expanded fuzzy matchers...')
+      setLoadingStage('Analyzing links and page content...')
 
       const parser = new DOMParser()
       const doc = parser.parseFromString(rawHtml, 'text/html')
@@ -189,8 +171,8 @@ export default function App() {
       const hasLinkMatch = (keywords: string[]) => {
         return keywords.some(kw => {
           const cleanKw = kw.replace(/[-_]/g, '')
-          return links.some(link => 
-            link.href.includes(cleanKw) || 
+          return links.some(link =>
+            link.href.includes(cleanKw) ||
             link.text.includes(cleanKw) ||
             link.rawHref.toLowerCase().includes(kw.toLowerCase())
           )
@@ -198,89 +180,61 @@ export default function App() {
       }
 
       const hasPrivacy = hasLinkMatch([
-        'privacy', 'privacypolicy', 'datapolicy', 'dataprotection', 
+        'privacy', 'privacypolicy', 'datapolicy', 'dataprotection',
         'privacystatement', 'gdpr', 'cookiepolicy', 'privacynotice',
         'legal', 'disclaimer', 'privacypolicies', 'datacollection',
         'personaldata', 'cookies'
       ])
 
       const hasTerms = hasLinkMatch([
-        'terms', 'termsofservice', 'termsofuse', 'tos', 'conditions', 
-        'useragreement', 'legalterms', 'termandconditions', 
+        'terms', 'termsofservice', 'termsofuse', 'tos', 'conditions',
+        'useragreement', 'legalterms', 'termandconditions',
         'termscondition', 't&c', 'tc', 'termsandconditions',
         'termofservice', 'termofuse', 'legalnotice'
       ])
 
       const hasAbout = hasLinkMatch([
-        'about', 'aboutus', 'whoweare', 'ourstory', 'companyinfo', 
+        'about', 'aboutus', 'whoweare', 'ourstory', 'companyinfo',
         'publisher', 'overview', 'aboutme', 'aboutthisblog',
         'aboutpage', 'story', 'abouttheauthor', 'team',
         'ourcompany', 'aboutwebsite', 'whoami'
       ])
 
       const hasContact = hasLinkMatch([
-        'contact', 'contactus', 'reachus', 'getintouch', 'support', 
+        'contact', 'contactus', 'reachus', 'getintouch', 'support',
         'helpcenter', 'feedback', 'contactinfo', 'emailus',
         'writeus', 'talktous', 'contactform', 'reachout',
         'contactme', 'contactpage', 'gethelp', 'questions'
       ])
 
-      let directPrivacy = false
-      let directTerms = false
-      let directAbout = false
-      let directContact = false
-
-      if (!hasPrivacy) {
-        directPrivacy = await checkDirectPath(baseUrl, [
-          '/privacy', '/privacy-policy', '/privacy-policy.html', 
-          '/privacy-policy.php', '/privacy-policy.asp',
-          '/privacy.html', '/privacy.php', '/gdpr'
-        ])
-      }
-
-      if (!hasTerms) {
-        directTerms = await checkDirectPath(baseUrl, [
-          '/terms', '/terms-of-service', '/terms-of-service.html',
-          '/terms.html', '/terms.php', '/terms-and-conditions',
-          '/tos', '/terms-of-use', '/terms-conditions'
-        ])
-      }
-
-      if (!hasAbout) {
-        directAbout = await checkDirectPath(baseUrl, [
-          '/about', '/about-us', '/about.html', '/about.php',
-          '/about-me', '/about-me.html', '/our-story'
-        ])
-      }
-
-      if (!hasContact) {
-        directContact = await checkDirectPath(baseUrl, [
-          '/contact', '/contact-us', '/contact.html', '/contact.php',
-          '/contact-me', '/contact-page', '/support', '/help'
-        ])
-      }
+      // Only fall back to the server-verified path check if no link was found on-page.
+      // pathChecks come from real HTTP status codes checked server-side (see /api/audit.js)
+      const directPrivacy = !hasPrivacy && pathChecks.privacy
+      const directTerms = !hasTerms && pathChecks.terms
+      const directAbout = !hasAbout && pathChecks.about
+      const directContact = !hasContact && pathChecks.contact
 
       const footer = doc.querySelector('footer')
-      const footerLinks = footer ? Array.from(footer.querySelectorAll('a')).map(a => 
+      const footerLinks = footer ? Array.from(footer.querySelectorAll('a')).map(a =>
         (a.textContent || '').toLowerCase()
       ) : []
 
-      const hasFooterPrivacy = footerLinks.some(text => 
+      const hasFooterPrivacy = footerLinks.some(text =>
         text.includes('privacy') || text.includes('policy')
       )
-      const hasFooterTerms = footerLinks.some(text => 
+      const hasFooterTerms = footerLinks.some(text =>
         text.includes('terms') || text.includes('conditions')
       )
-      const hasFooterAbout = footerLinks.some(text => 
+      const hasFooterAbout = footerLinks.some(text =>
         text.includes('about') || text.includes('company')
       )
-      const hasFooterContact = footerLinks.some(text => 
+      const hasFooterContact = footerLinks.some(text =>
         text.includes('contact') || text.includes('support')
       )
 
       const wordCount = bodyText.trim().split(/\s+/).filter(Boolean).length
-      const hasGoodLength = wordCount > 200
-      
+      const hasGoodLength = wordCount >= 150
+
       const titleTag = doc.querySelector('title')?.textContent || ''
       const hasMetaTitle = titleTag.trim().length > 3
 
@@ -314,8 +268,8 @@ export default function App() {
           id: 'privacy',
           name: 'Privacy Policy Page',
           passed: privacyFinal,
-          message: privacyFinal 
-            ? '✓ Privacy policy detected.' 
+          message: privacyFinal
+            ? '✓ Privacy policy detected.'
             : '✗ No Privacy Policy link or page found.',
           recommendation: privacyFinal ? undefined : 'Google AdSense mandates a visible Privacy Policy detailing cookie usage and advertising disclosures. Common paths: /privacy, /privacy-policy'
         },
@@ -323,8 +277,8 @@ export default function App() {
           id: 'terms',
           name: 'Terms of Service Page',
           passed: termsFinal,
-          message: termsFinal 
-            ? '✓ Terms of Service detected.' 
+          message: termsFinal
+            ? '✓ Terms of Service detected.'
             : '✗ No Terms of Service link or page found.',
           recommendation: termsFinal ? undefined : 'Add a Terms & Conditions page to establish site usage rules. Common paths: /terms, /terms-of-service'
         },
@@ -332,8 +286,8 @@ export default function App() {
           id: 'about',
           name: 'About Us / Publisher Info',
           passed: aboutFinal,
-          message: aboutFinal 
-            ? '✓ About section/page found.' 
+          message: aboutFinal
+            ? '✓ About section/page found.'
             : '✗ No About page link or page found.',
           recommendation: aboutFinal ? undefined : 'Create an About Us page detailing your background, publisher details, and editorial mission. Common paths: /about, /about-us'
         },
@@ -341,8 +295,8 @@ export default function App() {
           id: 'contact',
           name: 'Contact Channel',
           passed: contactFinal,
-          message: contactFinal 
-            ? '✓ Contact channel or page detected.' 
+          message: contactFinal
+            ? '✓ Contact channel or page detected.'
             : '✗ No Contact link or page found.',
           recommendation: contactFinal ? undefined : 'Provide clear contact methods (contact form or email) for user and advertiser communication. Common paths: /contact, /contact-us'
         },
@@ -350,17 +304,17 @@ export default function App() {
           id: 'content_depth',
           name: 'Content Depth & Quantity',
           passed: hasGoodLength,
-          message: hasGoodLength 
-            ? `✓ Extracted approximately ${wordCount} words on homepage.` 
+          message: hasGoodLength
+            ? `✓ Extracted approximately ${wordCount} words on homepage.`
             : `✗ Low content depth detected (~${wordCount} words).`,
-          recommendation: hasGoodLength ? undefined : 'AdSense requires substantial, high-quality content. Aim for at least 200-300 words on the homepage.'
+          recommendation: hasGoodLength ? undefined : 'AdSense requires substantial, high-quality content. Aim for at least 150-300 words on the homepage.'
         },
         {
           id: 'meta_title',
           name: 'SEO Title Metadata',
           passed: hasMetaTitle,
-          message: hasMetaTitle 
-            ? `✓ Title tag found: "${titleTag.slice(0, 45)}${titleTag.length > 45 ? '...' : ''}"` 
+          message: hasMetaTitle
+            ? `✓ Title tag found: "${titleTag.slice(0, 45)}${titleTag.length > 45 ? '...' : ''}"`
             : '✗ Missing or empty <title> tag.',
           recommendation: hasMetaTitle ? undefined : 'Add an explicit, descriptive <title> tag for search engine indexing.'
         },
@@ -368,8 +322,8 @@ export default function App() {
           id: 'meta_description',
           name: 'Meta Description Tag',
           passed: hasMetaDescription,
-          message: hasMetaDescription 
-            ? `✓ Meta description found (${metaDescription.length} characters).` 
+          message: hasMetaDescription
+            ? `✓ Meta description found (${metaDescription.length} characters).`
             : '✗ Missing meta description.',
           recommendation: hasMetaDescription ? undefined : 'Add a meta description (150-160 characters) for better SEO.'
         },
@@ -377,8 +331,8 @@ export default function App() {
           id: 'mobile_viewport',
           name: 'Mobile Responsive Viewport',
           passed: hasViewport,
-          message: hasViewport 
-            ? '✓ Viewport meta tag found (mobile responsive).' 
+          message: hasViewport
+            ? '✓ Viewport meta tag found (mobile responsive).'
             : '✗ Missing viewport meta tag.',
           recommendation: hasViewport ? undefined : 'Add <meta name="viewport" content="width=device-width, initial-scale=1.0"> for mobile optimization.'
         }
@@ -409,16 +363,16 @@ export default function App() {
       <header className="sticky top-0 z-40 bg-white/80 backdrop-blur-md border-b border-slate-200">
         <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <img 
-              src={logo} 
-              alt="AdSense Auditor Logo" 
+            <img
+              src={logo}
+              alt="AdSense Auditor Logo"
               className="h-9 w-auto object-contain rounded-lg"
             />
             <span className="font-bold text-lg text-slate-900 tracking-tight hidden sm:block">
               AdSense Auditor
             </span>
           </div>
-          
+
           {/* Desktop Navigation */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             <a href="/" className="text-blue-600">Home</a>
@@ -438,7 +392,7 @@ export default function App() {
               AdSense Guidelines
               <ExternalLink className="w-3 h-3" />
             </a>
-            
+
             {/* Mobile Menu Button */}
             <button
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
@@ -464,7 +418,7 @@ export default function App() {
 
       {/* Main Container */}
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 py-8 md:py-12 flex flex-col gap-8">
-        
+
         {/* Hero Section */}
         <section className="text-center max-w-2xl mx-auto space-y-3">
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-50 border border-blue-100 text-blue-700 text-xs font-semibold">
@@ -528,12 +482,12 @@ export default function App() {
               <div className="flex items-start gap-3">
                 <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
                 <div>
-                  <p className="font-semibold">CORS Fetch Failure</p>
+                  <p className="font-semibold">Audit Fetch Error</p>
                   <p className="text-amber-800 text-xs mt-0.5">{errorMsg}</p>
                 </div>
               </div>
-              <button 
-                onClick={() => analyzeWebsite()} 
+              <button
+                onClick={() => analyzeWebsite()}
                 className="text-xs font-semibold text-amber-900 underline flex items-center gap-1 hover:text-amber-950 flex-shrink-0"
               >
                 <RefreshCw className="w-3 h-3" /> Retry
@@ -551,9 +505,9 @@ export default function App() {
                 <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Audit Target</span>
                 <h2 className="text-2xl font-bold text-slate-900 flex items-center justify-center md:justify-start gap-2">
                   {auditResults.domain}
-                  <a 
-                    href={`https://${auditResults.domain}`} 
-                    target="_blank" 
+                  <a
+                    href={`https://${auditResults.domain}`}
+                    target="_blank"
                     rel="noopener noreferrer"
                     className="text-slate-400 hover:text-blue-600 transition-colors"
                   >
@@ -566,10 +520,7 @@ export default function App() {
               {/* Score Display */}
               <div className="flex items-center gap-4 bg-slate-50 px-6 py-4 rounded-2xl border border-slate-100">
                 <div className="text-center">
-                  <div className={`text-4xl font-extrabold tracking-tight ${
-                    auditResults.score >= 80 ? 'text-emerald-600' :
-                    auditResults.score >= 60 ? 'text-amber-600' : 'text-rose-600'
-                  }`}>
+                  <div className={`text-4xl font-extrabold tracking-tight ${getScoreColorClass(auditResults.score)}`}>
                     {auditResults.score}%
                   </div>
                   <span className="text-xs font-medium text-slate-500">Approval Score</span>
@@ -593,9 +544,7 @@ export default function App() {
                     <div className="flex-1 space-y-1">
                       <div className="flex items-center justify-between gap-2">
                         <h4 className="text-sm font-semibold text-slate-900">{check.name}</h4>
-                        <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${
-                          check.passed ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
-                        }`}>
+                        <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${check.passed ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
                           {check.passed ? 'Passed' : 'Action Req.'}
                         </span>
                       </div>
@@ -704,16 +653,14 @@ export default function App() {
                 <span className="font-bold text-emerald-600">${estimatedMonthlyEarnings.toFixed(0)} / $100</span>
               </div>
               <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
-                <div 
-                  className={`h-full transition-all duration-500 ${
-                    percentToPayout >= 100 ? 'bg-emerald-500' : 'bg-blue-600'
-                  }`}
+                <div
+                  className={`h-full transition-all duration-500 ${payoutBarColorClass}`}
                   style={{ width: `${Math.min(percentToPayout, 100)}%` }}
                 />
               </div>
               <p className="text-[10px] text-slate-500 text-center">
-                {percentToPayout >= 100 
-                  ? '🎉 Hits minimum $100 monthly payout threshold!' 
+                {percentToPayout >= 100
+                  ? '🎉 Hits minimum $100 monthly payout threshold!'
                   : `Need ~${Math.ceil(((minimumThreshold - estimatedMonthlyEarnings) / estimatedRpm) * 1000).toLocaleString()} more views for $100 payout.`}
               </p>
             </div>
